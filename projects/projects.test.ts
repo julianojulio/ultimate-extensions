@@ -53,6 +53,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   adjustHidden,
+  adjustLabels,
   adjustSplash,
   startArgs,
   absolutePath,
@@ -65,6 +66,8 @@ import {
   stopDecision,
   groups,
   ordered,
+  overrideFor,
+  parseOverrideInput,
   shownFile,
   shownStamps,
   stamped,
@@ -72,10 +75,12 @@ import {
   projectHome,
   projectKey,
   projectLabels,
+  projectOverrides,
   projectTarget,
   initials,
   linkOf,
   measured,
+  MAX_CUSTOM_INITIALS,
   questionCount,
   railTaken,
   readingWave,
@@ -97,6 +102,7 @@ import {
   splashLabel,
   sumLine,
   targetArgument,
+  tileLetters,
   uniqueByRoot,
   userSettings,
   splashEnabled,
@@ -1947,4 +1953,106 @@ test('restart summaries keep name as the folder name and render display when col
     'web (wt-1) — no answer in 20s',
     'web (wt-2) — restarted itself',
   ])
+})
+
+test('custom labels and initials are read from projects.labels, validated, and written cleanly', () => {
+  const userHome = '/Users/alice'
+  const home1 = '/Users/alice/.ultimate/projects/web-11111111'
+  const home2 = '/Users/alice/.ultimate/projects/web-22222222'
+
+  // Reading tolerates missing or malformed settings, normalises `~` and string shorthand.
+  assert.deepEqual(projectOverrides(undefined, userHome), {})
+  assert.deepEqual(projectOverrides({ projects: { labels: 'bad' } }, userHome), {})
+  const parsed = projectOverrides(
+    {
+      projects: {
+        labels: {
+          '~/.ultimate/projects/web-11111111/': { name: ' auth-fix ', initials: 'a1' },
+          [home2]: 'billing-wt',
+          '/Users/alice/.ultimate/projects/empty-00000000': { name: '   ', initials: '' },
+        },
+      },
+    },
+    userHome,
+  )
+  assert.deepEqual(overrideFor(home1, parsed, userHome), { name: 'auth-fix', initials: 'A1' })
+  assert.deepEqual(overrideFor(home2, parsed, userHome), { name: 'billing-wt' })
+  assert.equal(overrideFor('/Users/alice/.ultimate/projects/empty-00000000', parsed, userHome), undefined)
+
+  // Validation trims, uppercases initials, enforces MAX_CUSTOM_INITIALS, and returns undefined on blank.
+  assert.deepEqual(parseOverrideInput({ name: '  wt-1 ', initials: ' w1 ' }), {
+    name: 'wt-1',
+    initials: 'W1',
+  })
+  assert.deepEqual(parseOverrideInput({ initials: 'abc' }), { initials: 'ABC' })
+  assert.equal(parseOverrideInput({ name: '  ', initials: '' }), undefined)
+  assert.throws(
+    () => parseOverrideInput({ initials: 'x'.repeat(MAX_CUSTOM_INITIALS + 1) }),
+    /at most 3 characters/,
+  )
+  assert.throws(() => parseOverrideInput({ name: 123 }), /name must be a string/)
+  assert.throws(() => parseOverrideInput({ initials: 123 }), /initials must be a string/)
+
+  // Writing preserves unrelated keys, matches `~` keys, and returns the identical object on no-op.
+  const base = { modelFamilies: { default: 'x' }, projects: { hidden: ['/other'] } }
+  const added = adjustLabels(base, home1, { name: 'auth-fix', initials: 'A1' }, userHome)
+  assert.deepEqual(added, {
+    modelFamilies: { default: 'x' },
+    projects: {
+      hidden: ['/other'],
+      labels: { [home1]: { name: 'auth-fix', initials: 'A1' } },
+    },
+  })
+  assert.equal(adjustLabels(added, home1, { name: 'auth-fix', initials: 'A1' }, userHome), added)
+  // Clearing removes the entry; clearing an absent entry is a no-op.
+  const cleared = adjustLabels(added, home1, undefined, userHome)
+  assert.deepEqual(cleared, {
+    modelFamilies: { default: 'x' },
+    projects: { hidden: ['/other'], labels: {} },
+  })
+  assert.equal(adjustLabels(cleared, home1, undefined, userHome), cleared)
+  // Updating a hand-edited `~` key replaces it without creating a duplicate entry.
+  const tilde = { projects: { labels: { '~/.ultimate/projects/web-11111111': 'old' } } }
+  const updated = adjustLabels(tilde, home1, { name: 'new', initials: 'NW' }, userHome)
+  assert.deepEqual(updated, {
+    projects: { labels: { '~/.ultimate/projects/web-11111111': { name: 'new', initials: 'NW' } } },
+  })
+  // Malformed settings are refused without writing.
+  assert.throws(() => adjustLabels('nope', home1, { name: 'a' }, userHome), /settings/)
+  assert.throws(() => adjustLabels({ projects: [] }, home1, { name: 'a' }, userHome), /projects/)
+  assert.throws(
+    () => adjustLabels({ projects: { labels: [] } }, home1, { name: 'a' }, userHome),
+    /projects\.labels/,
+  )
+
+  // Overrides feed into projectLabels: renaming one colliding project makes it unique, custom initials win.
+  const rows = [
+    {
+      name: 'web',
+      root: '/Users/alice/worktrees/wt-1/src/packages/web',
+      home: home1,
+      override: { name: 'auth-fix', initials: 'AX' },
+    },
+    {
+      name: 'web',
+      root: '/Users/alice/worktrees/wt-2/src/packages/web',
+      home: home2,
+      override: { initials: 'B2' },
+    },
+    {
+      name: 'web',
+      root: '/Users/alice/worktrees/wt-3/src/packages/web',
+      home: '/Users/alice/.ultimate/projects/web-33333333',
+    },
+  ]
+  const labels = projectLabels(rows)
+  const l1 = labels.get(projectKey(rows[0]))!
+  const l2 = labels.get(projectKey(rows[1]))!
+  const l3 = labels.get(projectKey(rows[2]))!
+  assert.equal(l1.display, 'auth-fix')
+  assert.equal(tileLetters(l1), 'AX')
+  assert.equal(l2.display, 'web (wt-2)')
+  assert.equal(tileLetters(l2), 'B2')
+  assert.equal(l3.display, 'web (wt-3)')
+  assert.equal(tileLetters(l3), 'W3')
 })

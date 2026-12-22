@@ -15,13 +15,25 @@ export interface Repo {
   visibility: 'public' | 'private' | 'internal'
 }
 
+/**
+ * User-defined display override for a project, stored per home under `projects.labels` in
+ * `<user home>/.ultimate/settings.json`. Both fields are optional; clearing both removes the entry.
+ */
+export interface LabelOverride {
+  /** Custom display name for the panel, tooltip, phone list and update reports. */
+  name?: string
+  /** Custom tile initials (up to 3 characters, uppercased), overriding `initials()`. */
+  initials?: string
+}
+
 /** A project of the machine, as the rail shows it. */
 export interface Project {
   /** The project's own name (from `project.json` or folder basename): what actions accept when unique. */
   name: string
   /**
-   * The disambiguated screen label when another project shares `name` (for example `web (wt-1)`).
-   * Absent when `name` is unique, so `name` keeps meaning what actions accept.
+   * The screen label when it differs from `name` (either disambiguated from a colliding folder name,
+   * such as `web (wt-1)`, or overridden via `projects.labels`). Absent when identical to `name`, so
+   * `name` keeps meaning what actions accept.
    */
   display?: string
   /** The full path, which goes in the tile's panel. */
@@ -82,6 +94,11 @@ export interface Project {
    * executed.
    */
   command?: string
+  /**
+   * User display override from `projects.labels` in `~/.ultimate/settings.json`, carried on the row so
+   * the rail, phone list and panel editor all read one source of truth.
+   */
+  override?: LabelOverride
 }
 
 /**
@@ -219,7 +236,7 @@ export type PullResult =
 export interface RestartOutcome {
   /** The project's own name, matching what actions accept when unique. */
   name: string
-  /** The disambiguated label shown in summary lines when another project shares `name`. */
+  /** The screen label shown in summary lines when it differs from `name` (colliding or overridden). */
   display?: string
   /**
    * `restarted`: the generation that was announced now serves. `failed`: it did not come back in the
@@ -282,6 +299,12 @@ export interface ForgetResult {
 export type StopResult =
   | { stopped: true; project: Project }
   | { stopped: false; needsConfirm: true; pid: number; url?: string }
+
+/** What the `rename` action left: the project row and its saved override (absent when cleared). */
+export interface RenameResult {
+  project: Project
+  override?: LabelOverride
+}
 
 /** What the `seen` action left: the morning's line was read and will not be drawn again. */
 export interface Seen {

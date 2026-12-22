@@ -53,7 +53,7 @@ questions first, and no line at all when both are zero.
 
 ## Configuration
 
-Three keys of `~/.ultimate/settings.json` are this extension's; every other key of the file stays as it is.
+Four keys of `~/.ultimate/settings.json` are this extension's (including `projects.labels`, where `rename` stores per-home `name` and 1–3 character `initials`); every other key of the file stays as it is.
 
 **The splash switch.** The switch flips one entry, and a different set of extensions means a new web bundle,
 so every open window reloads:
@@ -67,7 +67,7 @@ this list, and the tile is gone on the next reading. Nothing is deleted: remove 
 the folder again with `+`, and the tile comes back.
 
 ```json
-{ "projects": { "hidden": ["~/.ultimate/projects/old-app-1a2b3c4d"] } }
+{ "projects": { "hidden": ["~/.ultimate/projects/old-app-1a2b3c4d"], "labels": { "~/.ultimate/projects/app-1a2b3c4d": { "name": "wt-1", "initials": "W1" } } } }
 ```
 
 ![The panel's forget question](screenshots/forget.png)
@@ -89,7 +89,7 @@ moved, what restarted, what failed and what waited for a merge; the ✕ puts it 
 
 ## Actions
 
-For agents and automation. The last five are **user only**: an agent calling them is refused, so nothing
+For agents and automation. The last six are **user only**: an agent calling them is refused, so nothing
 restarts every window, stops a host or hides a project behind the screen.
 
 | Action | What it does |
@@ -103,6 +103,7 @@ restarts every window, stops a host or hides a project behind the screen.
 | `stop` **user only** | `{ home, confirm? }` or `{ name, confirm? }`: takes that host down; asks first when not started here. |
 | `create` **user only** | `{ path }`: brings up the host of a new folder and returns the new project. |
 | `forget` **user only** | `{ home }` or `{ name }`: hides that project in `projects.hidden`. Refused for this window and a live host. |
+| `rename` **user only** | `{ home, name?, initials? }`: sets or clears a display name and/or 1–3 character tile initials in `projects.labels`. |
 | `splash` **user only** | `{ enabled }`: turns the splash animation on or off. |
 | `update` **user only** | Updates the clone once and restarts the hosts the clone moved past, one at a time. Returns the pull and one result per host. |
 

@@ -23,6 +23,7 @@ import { basename, isAbsolute, join, resolve } from 'node:path'
 import type {
   Clone,
   Diverged,
+  LabelOverride,
   Measurement,
   NightlyRecord,
   NightlyResult,
@@ -641,20 +642,30 @@ export function resolveProject<T extends { name: string; home: string; root?: st
   return matches[0]
 }
 
+/** Maximum length of custom tile initials so they stay readable inside a 32px tile. */
+export const MAX_CUSTOM_INITIALS = 3
+
 /**
- * How a project is labelled on screen when its folder name repeats: unique names keep `name` untouched;
- * colliding names gain a `qualifier` from the nearest ancestor directory where their paths diverge, so
- * the tile's initials, sibling tone shade and panel title tell them apart.
+ * How a project is labelled on screen: unique names keep `name` untouched, colliding names gain a
+ * `qualifier` from the nearest differing ancestor directory, and a user override in `projects.labels`
+ * takes precedence for the display name and/or tile initials.
  */
 export interface ProjectLabel {
-  /** `name` when unique, or `name (qualifier)` when another project shares `name`. */
+  /** Effective display name: `name` (or custom name) when unique, or `<name> (<qualifier>)` when colliding. */
   display: string
-  /** The distinguishing ancestor segment (or home suffix), present only when `name` collides. */
+  /** The distinguishing ancestor segment (or home suffix), present only when the effective name collides. */
   qualifier?: string
-  /** What `initials()` reads: `qualifier` when `name` collides, `name` otherwise. */
+  /** What `initials()` reads when no custom `initials` override is set. */
   initialsSource: string
-  /** What `colourOf()` reads: `name-qualifier` when `name` collides (same stem, neighbouring shades). */
+  /** Explicit custom initials from `projects.labels`, when set. */
+  initials?: string
+  /** What `colourOf()` reads: `<name>-<qualifier>` when colliding (same stem, neighbouring shades). */
   toneSource: string
+}
+
+/** The letters drawn inside a 32px tile: custom override when set, otherwise `initials(initialsSource)`. */
+export function tileLetters(label: ProjectLabel): string {
+  return label.initials ?? initials(label.initialsSource)
 }
 
 /** Ancestor directory segments of `root`, from immediate parent upwards. */
@@ -741,33 +752,44 @@ function qualifyGroup<T extends { name: string; root?: string; home?: string }>(
 
 /**
  * Computes the screen label, tile initials source and tone source for every row, keyed by `projectKey`.
- * Projects with a unique `name` stay untouched; projects that share a `name` are disambiguated by their
- * nearest differing ancestor folder.
+ * A project's `override.name` replaces `name` before collision grouping, so renaming one colliding project
+ * makes it unique while the remaining ones stay disambiguated. `override.initials` overrides tile letters
+ * directly.
  */
-export function projectLabels<T extends { name: string; root?: string; home?: string }>(
-  projects: readonly T[],
-): Map<string, ProjectLabel> {
+export function projectLabels<
+  T extends { name: string; root?: string; home?: string; override?: LabelOverride },
+>(projects: readonly T[]): Map<string, ProjectLabel> {
   const byName = new Map<string, T[]>()
   for (const project of projects) {
-    const group = byName.get(project.name)
+    const effective = project.override?.name || project.name
+    const group = byName.get(effective)
     if (group) group.push(project)
-    else byName.set(project.name, [project])
+    else byName.set(effective, [project])
   }
   const labels = new Map<string, ProjectLabel>()
   for (const [name, group] of byName) {
     if (group.length === 1) {
-      const key = projectKey(group[0])
-      labels.set(key, { display: name, initialsSource: name, toneSource: name })
+      const item = group[0]
+      const key = projectKey(item)
+      const customInitials = item.override?.initials
+      labels.set(key, {
+        display: name,
+        initialsSource: name,
+        ...(customInitials ? { initials: customInitials } : {}),
+        toneSource: name,
+      })
       continue
     }
     const qualifiers = qualifyGroup(group)
     for (const item of group) {
       const key = projectKey(item)
       const qualifier = qualifiers.get(key) ?? homeSuffix(item.home) ?? key
+      const customInitials = item.override?.initials
       labels.set(key, {
         display: `${name} (${qualifier})`,
         qualifier,
         initialsSource: qualifier,
+        ...(customInitials ? { initials: customInitials } : {}),
         toneSource: `${name}-${qualifier}`,
       })
     }
@@ -1031,6 +1053,120 @@ function asHomes(value: unknown): string[] {
   if (!Array.isArray(value) || value.some((home) => typeof home !== 'string'))
     throw new Error('projects.hidden must be an array of homes')
   return value as string[]
+}
+
+/** Lenient normalisation of one `projects.labels` entry on read (accepts string shorthand or object). */
+function normalizeOverride(value: unknown): LabelOverride | undefined {
+  if (typeof value === 'string') {
+    const name = value.trim()
+    return name ? { name } : undefined
+  }
+  if (!isObject(value)) return undefined
+  const name = typeof value.name === 'string' ? value.name.trim() : ''
+  const rawInitials = typeof value.initials === 'string' ? value.initials.trim() : ''
+  const customInitials = rawInitials
+    ? Array.from(rawInitials).slice(0, MAX_CUSTOM_INITIALS).join('').toUpperCase()
+    : ''
+  if (!name && !customInitials) return undefined
+  return {
+    ...(name ? { name } : {}),
+    ...(customInitials ? { initials: customInitials } : {}),
+  }
+}
+
+/**
+ * Per-home display overrides from `projects.labels` in `<user home>/.ultimate/settings.json`, keyed by
+ * `homeKey` so `~` and trailing slashes match the same home. Tolerates missing or malformed entries on
+ * read, matching `hiddenHomes`.
+ */
+export function projectOverrides(
+  settings: unknown,
+  userHome: string,
+): Record<string, LabelOverride> {
+  if (!isObject(settings)) return {}
+  const projects = settings.projects
+  if (!isObject(projects)) return {}
+  const labels = projects.labels
+  if (!isObject(labels)) return {}
+  const result: Record<string, LabelOverride> = {}
+  for (const [home, raw] of Object.entries(labels)) {
+    const override = normalizeOverride(raw)
+    if (override) result[homeKey(home, userHome)] = override
+  }
+  return result
+}
+
+/** Looks up a project's display override by its `home`. */
+export function overrideFor(
+  home: string | undefined,
+  overrides: Record<string, LabelOverride>,
+  userHome: string,
+): LabelOverride | undefined {
+  if (!home) return undefined
+  return overrides[homeKey(home, userHome)]
+}
+
+/**
+ * Validates the `{ name?, initials? }` arguments of the `rename` action. Trims both fields, uppercases
+ * `initials`, enforces `MAX_CUSTOM_INITIALS`, and returns `undefined` when both are blank (clearing the
+ * override).
+ */
+export function parseOverrideInput(args: unknown): LabelOverride | undefined {
+  if (!args || typeof args !== 'object' || Array.isArray(args))
+    throw new Error('rename expects an object')
+  const rawName = (args as { name?: unknown }).name
+  const rawInitials = (args as { initials?: unknown }).initials
+  if (rawName !== undefined && rawName !== null && typeof rawName !== 'string')
+    throw new Error('name must be a string')
+  if (rawInitials !== undefined && rawInitials !== null && typeof rawInitials !== 'string')
+    throw new Error('initials must be a string')
+  const name = typeof rawName === 'string' ? rawName.trim() : ''
+  const trimmedInitials = typeof rawInitials === 'string' ? rawInitials.trim() : ''
+  if (Array.from(trimmedInitials).length > MAX_CUSTOM_INITIALS)
+    throw new Error(`initials must be at most ${MAX_CUSTOM_INITIALS} characters`)
+  const customInitials = trimmedInitials.toUpperCase()
+  if (!name && !customInitials) return undefined
+  return {
+    ...(name ? { name } : {}),
+    ...(customInitials ? { initials: customInitials } : {}),
+  }
+}
+
+/**
+ * Rewrites `projects.labels` in `<user home>/.ultimate/settings.json` for one `home`, preserving every
+ * other key. Passing `undefined` removes the entry. Refuses malformed `settings`, `projects`, or
+ * `projects.labels` without writing, and returns the identical object when nothing changes.
+ */
+export function adjustLabels(
+  settings: unknown,
+  home: string,
+  override: LabelOverride | undefined,
+  userHome: string,
+): Record<string, unknown> {
+  const object = asObject(settings, 'settings')
+  const projects = object.projects === undefined ? undefined : asObject(object.projects, 'projects')
+  const labels =
+    projects?.labels === undefined ? {} : asObject(projects.labels, 'projects.labels')
+  const key = homeKey(home, userHome)
+  const matchingKeys = Object.keys(labels).filter((item) => homeKey(item, userHome) === key)
+  if (!override) {
+    if (matchingKeys.length === 0) return object
+    const next: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(labels)) {
+      if (homeKey(k, userHome) !== key) next[k] = v
+    }
+    return { ...object, projects: { ...projects, labels: next } }
+  }
+  if (matchingKeys.length === 1) {
+    const existing = normalizeOverride(labels[matchingKeys[0]])
+    if (existing?.name === override.name && existing?.initials === override.initials) return object
+  }
+  const next: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(labels)) {
+    if (homeKey(k, userHome) !== key) next[k] = v
+  }
+  next[matchingKeys[0] ?? home] = override
+  return { ...object, projects: { ...projects, labels: next } }
 }
 
 /**

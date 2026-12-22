@@ -67,11 +67,12 @@
  * Outside the homes of the projects it brought up, this extension writes **four** files, all in this
  * machine's `~/.ultimate/`:
  *
- * - `settings.json` — the splash animation on or off (the `splash` action) and the homes the rail hides
- *   (the `forget` action, and `create` bringing one of them back). Nothing comes from memory: each action
- *   reads the file, touches only its own key (`extensions.disable`'s `splash` entry, `projects.hidden`)
- *   and refuses, without writing, what the core would refuse whole — invalid JSON, an `extensions` that is
- *   not an object, a `projects` that is not an object (see README).
+ * - `settings.json` — the splash animation on or off (the `splash` action), the homes the rail hides
+ *   (the `forget` action, and `create` bringing one of them back), and per-home display overrides (the
+ *   `rename` action). Nothing comes from memory: each action reads the file, touches only its own key
+ *   (`extensions.disable`'s `splash` entry, `projects.hidden`, `projects.labels`) and refuses, without
+ *   writing, what the core would refuse whole — invalid JSON, an `extensions` that is not an object, a
+ *   `projects` that is not an object (see README).
  * - `projects-shown.json` — when each project's rail was last opened (`shown`), which is the order of the
  *   tiles, and the only thing `shown` writes: the newest 100 homes, through a temporary and a `rename`, and
  *   a file that cannot be read is treated as empty rather than repaired.
@@ -138,6 +139,7 @@ import type { JsonValue } from '@earendil-works/chord/json'
 import { defineExtension } from '@earendil-works/pi-durable'
 import {
   adjustHidden,
+  adjustLabels,
   adjustSplash,
   afterRefusal,
   ago,
@@ -151,6 +153,8 @@ import {
   nightlyDays,
   nightlyFile,
   nightlyView,
+  overrideFor,
+  parseOverrideInput,
   retryPlan,
   tookTurn,
   workingNames,
@@ -176,6 +180,7 @@ import {
   projectHome,
   projectKey,
   projectLabels,
+  projectOverrides,
   repoSlug,
   repoVisibility,
   resolveProject,
@@ -190,6 +195,7 @@ import type { Candidate, Planned, ProjectTarget } from './projects.ts'
 import type {
   Clone,
   Diverged,
+  LabelOverride,
   State,
   Measurement,
   NightlyRecord,
@@ -197,6 +203,7 @@ import type {
   CreateResult,
   ForgetResult,
   PullResult,
+  RenameResult,
   Repo,
   RestartOutcome,
   Shown,
@@ -559,6 +566,7 @@ function toRow(
   shownAt?: number,
   restart?: boolean,
   display?: string,
+  override?: LabelOverride,
 ): Project {
   const cmd = command(project.root)
   const origin = project.running ? hostOrigin(project.running.url) : undefined
@@ -577,6 +585,7 @@ function toRow(
     ...(cmd ? { command: cmd } : {}),
     ...(reason ? { reason } : {}),
     ...(restart ? { restart: true } : {}),
+    ...(override ? { override } : {}),
     ...(measurements
       ? {
           working: measurements.working,
@@ -585,6 +594,28 @@ function toRow(
         }
       : {}),
   }
+}
+
+/** Attaches each project's `projects.labels` override from `settings` once, before `projectLabels`. */
+function withOverrides(
+  projects: readonly HostProject[],
+  settings: unknown,
+): (HostProject & { override?: LabelOverride })[] {
+  const overrides = projectOverrides(settings, userHome())
+  return projects.map((project) => {
+    const override = overrideFor(project.home, overrides, userHome())
+    return override ? { ...project, override } : project
+  })
+}
+
+/** Extracts a required `home` argument for actions where `name` carries new data rather than identity. */
+function homeArgument(args: JsonValue): string {
+  const value =
+    args && typeof args === 'object' && !Array.isArray(args)
+      ? (args as { home?: unknown }).home
+      : undefined
+  if (typeof value !== 'string' || !value.trim()) throw new Error('home must be a project home')
+  return value.trim()
 }
 
 /** The project by home (preferred) or unique name, read from disk now (`host.projects()` reads the lock on
@@ -762,8 +793,9 @@ async function writeJsonAtomic(path: string, value: unknown) {
 
 /**
  * The writes to a file of this extension, one at a time and in order **within this host process**: the
- * settings (this extension writes `splash` and `projects.hidden`, the model settings write other keys) and
- * the stamps file. Two read-modify-write passes in the middle of each other lose one of them in silence.
+ * settings (this extension writes `splash`, `projects.hidden` and `projects.labels`, the model settings
+ * write other keys) and the stamps file. Two read-modify-write passes in the middle of each other lose
+ * one of them in silence.
  * Every project window is its own host, so a write of another window is not queued with this one — for the
  * stamps that costs one line, which the next page load of that project writes again. The queue is keyed by
  * the path and is a `host.resource`, so a hot reload keeps the same one.
@@ -1150,7 +1182,10 @@ async function askRefreshed(origin: string, signal: AbortSignal): Promise<boolea
 async function candidatesOf(ctx: Context, signal: AbortSignal): Promise<Candidate[]> {
   const stamps = await readShown()
   const rows = ordered(
-    uniqueByRoot((await ctx.host.projects()).filter((project) => project.root)).map((project) => ({
+    withOverrides(
+      uniqueByRoot((await ctx.host.projects()).filter((project) => project.root)),
+      (await readSettings()).settings,
+    ).map((project) => ({
       ...project,
       shownAt: stamps[project.home],
     })),
@@ -1428,7 +1463,10 @@ async function dropPastNights(day: string) {
  * the night: its silence is not a reason to skip.
  */
 async function workingElsewhere(ctx: Context, signal: AbortSignal): Promise<string[]> {
-  const rows = uniqueByRoot((await ctx.host.projects()).filter((project) => project.root))
+  const rows = withOverrides(
+    uniqueByRoot((await ctx.host.projects()).filter((project) => project.root)),
+    (await readSettings()).settings,
+  )
   const labels = projectLabels(rows)
   const labelOf = (row: HostProject) => labels.get(projectKey(row))?.display ?? row.name
   const answers = await Promise.all(
@@ -1629,10 +1667,13 @@ export const actions = {
     // The last night of the automatic update, read from its record: one line the morning reads, and nothing
     // at all when the night had nothing to say or the reader put it away.
     const nightly = nightlyView(await latestNightly(), localDay(new Date()))
-    const projects = withoutHidden(
-      uniqueByRoot((await ctx.host.projects()).filter((project) => project.root)),
-      hiddenHomes(settings.settings),
-      userHome(),
+    const projects = withOverrides(
+      withoutHidden(
+        uniqueByRoot((await ctx.host.projects()).filter((project) => project.root)),
+        hiddenHomes(settings.settings),
+        userHome(),
+      ),
+      settings.settings,
     )
     const splash = splashEnabled(settings.settings)
     const labels = projectLabels(projects)
@@ -1645,7 +1686,7 @@ export const actions = {
       return {
         projects: ordered(
           projects.map((project) =>
-            toRow(project, undefined, stamp(project), undefined, displayOf(project)),
+            toRow(project, undefined, stamp(project), undefined, displayOf(project), project.override),
           ),
         ),
         at,
@@ -1663,12 +1704,14 @@ export const actions = {
     const lines = await Promise.all(
       projects.map(async (project): Promise<Project> => {
         const display = displayOf(project)
+        const custom = project.override
         // This window's project: the measurements are this host's, with no trip at all.
-        if (project.current) return toRow(project, here, stamp(project), clone?.restart, display)
+        if (project.current) return toRow(project, here, stamp(project), clone?.restart, display, custom)
         // Stopped: there is no one to ask, and the screen shows the command in place of the measurement.
-        if (!project.running) return toRow(project, undefined, stamp(project), undefined, display)
+        if (!project.running)
+          return toRow(project, undefined, stamp(project), undefined, display, custom)
         const origin = hostOrigin(project.running.url)
-        if (!origin) return toRow(project, undefined, stamp(project), undefined, display)
+        if (!origin) return toRow(project, undefined, stamp(project), undefined, display, custom)
         try {
           const answer = await ask(origin, ctx.signal)
           return toRow(
@@ -1677,6 +1720,7 @@ export const actions = {
             stamp(project),
             answer.restart,
             display,
+            custom,
           )
         } catch (error) {
           return toRow(
@@ -1690,6 +1734,7 @@ export const actions = {
             stamp(project),
             undefined,
             display,
+            custom,
           )
         }
       }),
@@ -1728,9 +1773,9 @@ export const actions = {
    * Turns the splash animation on or off in **this machine's** settings
    * (`<user home>/.ultimate/settings.json`): `splash` enters `extensions.disable` (turning off) or leaves
    * it (turning on), and every other key of the file stays as it is — this extension's `projects.hidden`
-   * included, `modelFamilies` or whatever else there is. A project's own settings is never touched: a
-   * project can say the opposite on top, and that is its decision. Two actions write this file: this one
-   * and `forget` (see the header of this file).
+   * and `projects.labels` included, `modelFamilies` or whatever else there is. A project's own settings is
+   * never touched: a project can say the opposite on top, and that is its decision. Three actions write this
+   * file: this one, `forget` and `rename` (see the header of this file).
    *
    * What could not be preserved is refused **without writing**: invalid JSON, a file that is not an object,
    * an `extensions` that is not an object, a `disable` that is not a list of names — the core would reject
@@ -1994,16 +2039,57 @@ export const actions = {
     })
     return { hidden: true, project: toRow(project) }
   },
+
+  /**
+   * Sets or clears a project's display override (`name` and/or `initials`) in `projects.labels` of
+   * `<user home>/.ultimate/settings.json`. Keyed by `home`, preserving every other key and refusing
+   * malformed settings without writing. Passing empty `name` and `initials` removes the override.
+   */
+  async rename(args: JsonValue, ctx: Context): Promise<RenameResult> {
+    const project = await findProject(ctx, { home: homeArgument(args) })
+    const override = parseOverrideInput(args)
+    const path = userSettings(userHome())
+    let saved: Record<string, unknown> = {}
+    await serialised(ctx, path, async () => {
+      const parsed = await readSettings()
+      if (parsed.problem)
+        throw new Error(`Cannot rename ${project.name}: ${parsed.problem}. Nothing was written`)
+      const before = parsed.settings ?? {}
+      let after: Record<string, unknown>
+      try {
+        after = adjustLabels(before, project.home, override, userHome())
+      } catch (error) {
+        throw new Error(
+          `Cannot rename ${project.name}: ${path}: ${reason(error)}. Nothing was written`,
+        )
+      }
+      if (after !== before) await writeSettings(path, after)
+      saved = after
+    })
+    const visible = withOverrides(
+      withoutHidden(
+        uniqueByRoot((await ctx.host.projects()).filter((item) => item.root)),
+        hiddenHomes(saved),
+        userHome(),
+      ),
+      saved,
+    )
+    const display = projectLabels(visible).get(projectKey(project))?.display
+    return {
+      project: toRow(project, undefined, undefined, undefined, display, override),
+      ...(override ? { override } : {}),
+    }
+  },
 }
 
 /**
- * The actions only a click may take: stopping a host, creating one, hiding one from the rail, turning this
- * machine's splash animation on or off, and updating the clone and restarting the machine's hosts. An agent
- * calling the extension cannot do them behind the screen — which is also what makes the confirmation of
- * `stop` mean something, since `confirm: true` from an agent is not a person saying yes. The last of them is
- * the one that must not happen behind the screen: restarting another window **interrupts the turn running
- * there** (it resumes from the checkpoint), and an agent cannot decide that. `list`, `measure`, `state` and
- * `start` stay open: the rail, the phone and another project's window read them, and a host that is down is
- * brought up by whoever needs it.
+ * The actions only a click may take: stopping a host, creating one, hiding one from the rail, renaming a
+ * tile's label, turning this machine's splash animation on or off, and updating the clone and restarting
+ * the machine's hosts. An agent calling the extension cannot do them behind the screen — which is also what
+ * makes the confirmation of `stop` mean something, since `confirm: true` from an agent is not a person
+ * saying yes. The last of them is the one that must not happen behind the screen: restarting another window
+ * **interrupts the turn running there** (it resumes from the checkpoint), and an agent cannot decide that.
+ * `list`, `measure`, `state` and `start` stay open: the rail, the phone and another project's window read
+ * them, and a host that is down is brought up by whoever needs it.
  */
-export const userActions = ['stop', 'create', 'splash', 'forget', 'update']
+export const userActions = ['stop', 'create', 'splash', 'forget', 'rename', 'update']

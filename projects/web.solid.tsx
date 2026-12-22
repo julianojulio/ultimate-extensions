@@ -64,6 +64,7 @@ import {
   LoaderCircleIcon,
   LockIcon,
   MoonIcon,
+  PencilIcon,
   PlayIcon,
   PlusIcon,
   RotateCwIcon,
@@ -118,6 +119,7 @@ import {
   initials,
   linkOf,
   measured,
+  MAX_CUSTOM_INITIALS,
   nightlyTone,
   outcomeLine,
   pullLine,
@@ -137,6 +139,7 @@ import {
   splashLabel,
   hasMeasurement,
   questionsTitle,
+  tileLetters,
   tileTitle,
   updateTitle,
   WAVE_INTERVAL,
@@ -148,6 +151,7 @@ import type {
   Project,
   CreateResult,
   ForgetResult,
+  RenameResult,
   Shown,
   StopResult,
   Section,
@@ -175,6 +179,12 @@ const StopAction = actionRef<ProjectTarget & { confirm?: boolean }, StopResult>(
 
 /** `{ home }` or `{ name }` → hides that project from this rail: its home enters the machine's `projects.hidden`. */
 const ForgetAction = actionRef<ProjectTarget, ForgetResult>('projects', 'forget')
+
+/** `{ home, name?, initials? }` → sets or clears this project's display label override in `projects.labels`. */
+const RenameAction = actionRef<
+  { home: string; name?: string; initials?: string },
+  RenameResult
+>('projects', 'rename')
 
 /** `{ path }` → brings a folder's host up (or selects the project that is already that folder). */
 const CreateAction = actionRef<{ path: string }, CreateResult>('projects', 'create')
@@ -1007,10 +1017,14 @@ function Tile(props: {
   const { copied, copy } = useCopy()
   const [panelOpen, setPanelOpen] = createSignal(false)
   const [anchor, setAnchor] = createSignal<JSX.CSSProperties>()
-  const [pending, setPending] = createSignal<'start' | 'stop' | 'forget'>()
+  const [pending, setPending] = createSignal<'start' | 'stop' | 'forget' | 'rename'>()
   const [confirm, setConfirm] = createSignal<{ pid: number; url?: string }>()
   /** The question is on screen: `forget` is the only action of the panel that removes a tile. */
   const [forgetAsk, setForgetAsk] = createSignal(false)
+  /** Inline display-override editor for `projects.labels` (`name` and optional tile `initials`). */
+  const [renameAsk, setRenameAsk] = createSignal(false)
+  const [draftName, setDraftName] = createSignal('')
+  const [draftInitials, setDraftInitials] = createSignal('')
   const [error, setError] = createSignal<string>()
   const [measuring, setMeasuring] = createSignal(false)
   let frame: HTMLDivElement | undefined
@@ -1110,6 +1124,8 @@ function Tile(props: {
   const leave = () => {
     clearTimeout(delayed)
     delayed = undefined
+    // Keep the panel open while typing in the inline rename form even if the pointer drifts away.
+    if (renameAsk() && frame?.contains(document.activeElement)) return
     clearTimeout(exit)
     exit = setTimeout(close, 150)
   }
@@ -1119,6 +1135,7 @@ function Tile(props: {
     setPanelOpen(false)
     setConfirm(undefined)
     setForgetAsk(false)
+    setRenameAsk(false)
   }
 
   // The panel is anchored where it opened: a scroll (of the rail or of anything behind it) would leave tile
@@ -1205,7 +1222,32 @@ function Tile(props: {
     }
   }
 
-  const letters = () => initials(props.label.initialsSource)
+  const openRename = () => {
+    setError(undefined)
+    setForgetAsk(false)
+    setConfirm(undefined)
+    setDraftName(props.project.override?.name ?? '')
+    setDraftInitials(props.project.override?.initials ?? '')
+    setRenameAsk(true)
+  }
+
+  const saveRename = async (nextName: string, nextInitials: string) => {
+    const home = props.project.home
+    if (!home) return
+    setError(undefined)
+    setPending('rename')
+    try {
+      await api.action(RenameAction, { home, name: nextName, initials: nextInitials })
+      setRenameAsk(false)
+      await props.onChanged()
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setPending(undefined)
+    }
+  }
+
+  const letters = () => tileLetters(props.label)
   // The tone of this project — its wash, its ink and the edge of the one this window shows. It is applied to
   // the three shapes the tile takes (this window, a host, a stopped project) so a project looks the same
   // wherever it is in the rail.
@@ -1411,7 +1453,7 @@ function Tile(props: {
                   </p>
                 )}
               </Show>
-              <div class="flex items-center gap-1">
+              <div class="flex flex-wrap items-center gap-1">
                 <Button
                   class="h-6 gap-1 px-1.5 text-[11px] text-muted-foreground"
                   disabled={!props.project.command}
@@ -1429,6 +1471,20 @@ function Tile(props: {
                   </Show>
                   command
                 </Button>
+                <Show when={props.project.home}>
+                  <Button
+                    class="h-6 gap-1 px-1.5 text-[11px] text-muted-foreground"
+                    disabled={pending() === 'rename'}
+                    onClick={openRename}
+                    size="xs"
+                    title="Set a custom display name or tile initials for this project"
+                    type="button"
+                    variant="ghost"
+                  >
+                    <PencilIcon class="size-3" />
+                    rename
+                  </Button>
+                </Show>
                 <Show when={canStop(props.project)}>
                   <Button
                     class="h-6 gap-1 px-1.5 text-[11px] text-muted-foreground"
@@ -1465,6 +1521,72 @@ function Tile(props: {
                   </Button>
                 </Show>
               </div>
+              <Show when={renameAsk()}>
+                <form
+                  class="flex flex-col gap-1.5 rounded-md bg-muted/50 p-2"
+                  data-rename={props.project.home}
+                  onSubmit={(event) => {
+                    event.preventDefault()
+                    void saveRename(draftName(), draftInitials())
+                  }}
+                >
+                  <label class="flex flex-col gap-0.5">
+                    <span class="font-mono text-[9.5px] tracking-wide text-muted-foreground/70 uppercase">
+                      label
+                    </span>
+                    <input
+                      aria-label="Display name"
+                      class="h-6 w-full min-w-0 rounded border border-input bg-background px-1.5 font-mono text-[11px] outline-none placeholder:text-muted-foreground/50 focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring/40 disabled:opacity-60"
+                      disabled={pending() === 'rename'}
+                      onInput={(event) => setDraftName(event.currentTarget.value)}
+                      placeholder={props.project.name}
+                      spellcheck={false}
+                      value={draftName()}
+                    />
+                  </label>
+                  <label class="flex flex-col gap-0.5">
+                    <span class="font-mono text-[9.5px] tracking-wide text-muted-foreground/70 uppercase">
+                      initials (1–{MAX_CUSTOM_INITIALS})
+                    </span>
+                    <input
+                      aria-label="Tile initials"
+                      class="h-6 w-20 rounded border border-input bg-background px-1.5 font-mono text-[11px] uppercase outline-none placeholder:text-muted-foreground/50 focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring/40 disabled:opacity-60"
+                      disabled={pending() === 'rename'}
+                      maxlength={MAX_CUSTOM_INITIALS}
+                      onInput={(event) => setDraftInitials(event.currentTarget.value.toUpperCase())}
+                      placeholder={initials(props.label.initialsSource)}
+                      spellcheck={false}
+                      value={draftInitials()}
+                    />
+                  </label>
+                  <div class="flex items-center gap-2 font-mono text-[10px]">
+                    <button
+                      class="cursor-pointer text-brand outline-none hover:underline focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                      disabled={pending() === 'rename'}
+                      type="submit"
+                    >
+                      {pending() === 'rename' ? 'saving…' : 'save'}
+                    </button>
+                    <Show when={props.project.override}>
+                      <button
+                        class="cursor-pointer text-muted-foreground outline-none hover:text-error focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                        disabled={pending() === 'rename'}
+                        onClick={() => void saveRename('', '')}
+                        type="button"
+                      >
+                        reset
+                      </button>
+                    </Show>
+                    <button
+                      class="cursor-pointer text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+                      onClick={() => setRenameAsk(false)}
+                      type="button"
+                    >
+                      cancel
+                    </button>
+                  </div>
+                </form>
+              </Show>
               <Show when={forgetAsk()}>
                 <div class="flex flex-col gap-1 rounded-md bg-muted/50 p-2" data-forget={props.project.name}>
                   <p class="leading-relaxed text-muted-foreground">
